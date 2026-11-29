@@ -49,8 +49,30 @@
     <div id="sample-result" class="result"></div>
   </section>
 
+  <section class="panel" id="forward-panel">
+    <h2>3. 落地转发限速</h2>
+    <form id="forward-form">
+      <label>每秒字节上限
+        <input id="forward-rate" type="number" min="0" step="1" value="0" title="0 表示不限速">
+      </label>
+      <label>报文最长等待 ms
+        <input id="forward-wait" type="number" min="0" step="1" value="0" title="0 表示不设期限">
+      </label>
+      <button type="submit" class="primary">应用（即时生效）</button>
+    </form>
+    <p class="hint">额度按最近 1 秒内成功发出的 UDP 载荷字节数计算（含遥测报文头）；改上限不退还最近 1 秒已发字节。待发按收包先后放行，最多 256 包，满时丢新包；从收包起超时即丢弃。排队/丢包不影响收包登记与旁路抓包。</p>
+    <div id="forward-cards" class="cards"></div>
+    <div class="table-wrap"><table id="forward-table">
+      <thead><tr>
+        <th>位置</th><th>报文编号</th><th>字节</th><th>已等 ms</th>
+        <th>距到期 ms</th><th>结论 / 原因</th>
+      </tr></thead>
+      <tbody></tbody>
+    </table></div>
+  </section>
+
   <section class="panel">
-    <h2>3. 按报文编号对照</h2>
+    <h2>4. 按报文编号对照</h2>
     <form id="lookup-form">
       <label>编号（逗号/空格分隔）<input id="lookup-ids" placeholder="例如 1,2,3,7-10"></label>
       <button type="submit">对照</button>
@@ -60,7 +82,7 @@
     <div class="table-wrap"><table id="lookup-table">
       <thead><tr>
         <th>报文编号</th><th>批次</th><th>业务收包</th><th>收包时间</th>
-        <th>各轮抓包</th><th>结论</th>
+        <th>落地转发</th><th>各轮抓包</th><th>结论</th>
       </tr></thead>
       <tbody></tbody>
     </table></div>

@@ -13,6 +13,18 @@ const REASON_TEXT = {
   pending: "待抓包端读取",
 };
 
+const FORWARD_STATE_TEXT = {
+  pending: "待发",
+  sent: "已发",
+  dropped: "丢弃",
+};
+
+const FORWARD_REASON_TEXT = {
+  queue_full: "待发队列满（丢新包）",
+  expired: "等待超时",
+  send_error: "发送失败",
+};
+
 function fmtTime(ts) {
   if (!ts) return "-";
   const d = new Date(ts * 1000);
@@ -73,6 +85,23 @@ $("pause-btn").addEventListener("click", async () => {
   }
 });
 
+$("forward-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const payload = {
+    bytes_per_second: Number($("forward-rate").value || 0),
+    max_wait_ms: Number($("forward-wait").value || 0),
+  };
+  try {
+    const res = await postJSON("/api/forward/config", payload);
+    $("sample-result").textContent =
+      `落地转发上限：${res.bytes_per_second} 字节/秒 · ` +
+      `最长等待 ${res.max_wait_ms} ms（即时生效）。`;
+    await refresh();
+  } catch (err) {
+    alert("设置转发上限失败：" + err.message);
+  }
+});
+
 $("sample-form").addEventListener("submit", async (ev) => {
   ev.preventDefault();
   if (!state || !state.current_round) {
@@ -95,8 +124,8 @@ $("sample-form").addEventListener("submit", async (ev) => {
       `实发 ${rec.sent_ids.length} 条，模拟上游不发 ${rec.skipped_ids.length} 条。`;
     $("lookup-ids").value = rangeText(rec.generated_ids);
     await refresh();
-    // 稍等抓包线程取完本批，再自动对照，避免整批显示“待读”。
-    setTimeout(() => { doLookup(rec.generated_ids); }, 400);
+    // 稍等抓包线程取完本批、落地转发放行完，再自动对照。
+    setTimeout(() => { doLookup(rec.generated_ids); }, 600);
   } catch (err) {
     alert("发送失败：" + err.message);
   } finally {
@@ -226,17 +255,21 @@ function renderLookup(res) {
           + `R${r.round_id}·${r.caught ? "抓到" : (REASON_TEXT[r.reason] || r.reason)}</span>`).join(" ")
       : "<span class='chip pending'>—</span>";
 
+    const forwardCell = renderForwardCell(item.forward);
+
     const tr = document.createElement("tr");
     tr.innerHTML = `
       <td class="num">${item.business_id}</td>
       <td class="num">${receipt ? receipt.sample_id : "-"}</td>
       <td>${receipt ? (receipt.in_scope ? "是" : "是（端口不符）") : "<span class='chip loss'>否</span>"}</td>
       <td>${receipt ? fmtTime(receipt.received_at) : "-"}</td>
+      <td>${forwardCell}</td>
       <td>${roundCell}</td>
       <td><span class="chip ${chipClass}">${verdict}</span></td>`;
     tbody.appendChild(tr);
   }
   const sink = res.sink || {};
+  const fw = res.forwarder || {};
   $("lookup-summary").innerHTML =
     `共对照 <strong>${lookupRows.length}</strong> 条：` +
     `<span class="t-ok">业务收到且抓到 ${ok}</span> · ` +
@@ -245,7 +278,23 @@ function renderLookup(res) {
     (mirrorOnly ? ` · 镜像见到但业务未收 ${mirrorOnly}` : "") +
     ` · 待读 ${lookupRows.filter((i) => (i.rounds || []).some((r) => r.reason === "pending")).length}` +
     (outScope ? ` · 未进对照 ${outScope}` : "") +
-    `。转发落地端已收 ${sink.received ?? "-"} 条。`;
+    `。落地转发：待发 ${fw.pending ?? "-"}、已发 ${fw.sent ?? "-"}、` +
+    `队列满丢 ${fw.dropped_full ?? "-"}、超时丢 ${fw.dropped_expired ?? "-"}` +
+    `；落地端已收 ${sink.received ?? "-"} 条。`;
+}
+
+function renderForwardCell(fwd) {
+  if (!fwd) return "<span class='chip pending'>—</span>";
+  const text = FORWARD_STATE_TEXT[fwd.state] || fwd.state;
+  const cls = fwd.state === "sent" ? "caught"
+    : (fwd.state === "pending" ? "pending" : "loss");
+  let extra = "";
+  if (fwd.state === "dropped" && fwd.reason) {
+    extra = `·${FORWARD_REASON_TEXT[fwd.reason] || fwd.reason}`;
+  } else if (fwd.state === "pending" && fwd.waited_ms != null) {
+    extra = `·已等 ${Math.round(fwd.waited_ms)}ms`;
+  }
+  return `<span class="chip ${cls}">${text}${extra}</span>`;
 }
 
 // ---------------------------------------------------------------- refresh
@@ -265,7 +314,94 @@ async function refresh() {
   badge.className = "badge " + (paused ? "on" : "ok");
 
   renderRounds(s);
+  renderForward(s);
   renderConsole(s);
+}
+
+function renderForward(s) {
+  const fw = s.forwarder || {};
+  const form = $("forward-form");
+  // 不打断正在输入的值：只在没有焦点时同步。
+  if (form && !form.contains(document.activeElement)) {
+    $("forward-rate").value = fw.bytes_per_second ?? 0;
+    $("forward-wait").value = fw.max_wait_ms ?? 0;
+  }
+  const cards = $("forward-cards");
+  cards.innerHTML = "";
+  const cardData = [
+    ["每秒字节上限", fw.bytes_per_second ? fw.bytes_per_second : "不限"],
+    ["最近 1 秒已发字节", fw.window_bytes ?? "-"],
+    ["待发", `${fw.pending ?? "-"} / ${fw.capacity ?? 256}`],
+    ["待发字节", fw.pending_bytes ?? "-"],
+    ["已发", fw.sent ?? "-"],
+    ["队列满丢新包", fw.dropped_full ?? "-"],
+    ["等待超时丢弃", fw.dropped_expired ?? "-"],
+    ["发送失败", fw.send_errors ?? "-"],
+  ];
+  for (const [k, v] of cardData) {
+    const div = document.createElement("div");
+    div.className = "card";
+    div.innerHTML = `<div class="k">${k}</div><div class="v">${v}</div>`;
+    cards.appendChild(div);
+  }
+}
+
+async function refreshForwardTable() {
+  let res;
+  try {
+    res = await api("/api/forward/pending");
+  } catch (_) {
+    return;
+  }
+  const tbody = $("forward-table").querySelector("tbody");
+  tbody.innerHTML = "";
+  (res.items || []).forEach((it, index) => {
+    const tr = document.createElement("tr");
+    tr.innerHTML = `
+      <td>${index === 0 ? "待发队首" : "待发"}</td>
+      <td class="num">${it.business_id}</td>
+      <td class="num">${it.bytes}</td>
+      <td class="num">${it.waited_ms}</td>
+      <td class="num">${it.expires_in_ms == null ? "—" : it.expires_in_ms}</td>
+      <td><span class="chip pending">等待额度</span></td>`;
+    tbody.appendChild(tr);
+  });
+  const recent = (forwardRecent || [])
+    .filter((i) => (i.forward || {}).state !== "pending")
+    .slice(-30).reverse();
+  for (const it of recent) {
+    const fwd = it.forward || {};
+    const tr = document.createElement("tr");
+    tr.innerHTML = `
+      <td>最近已发/丢弃</td>
+      <td class="num">${it.business_id}</td>
+      <td class="num">${fwd.bytes ?? "-"}</td>
+      <td class="num">${fwd.waited_ms == null ? "—" : Math.round(fwd.waited_ms)}</td>
+      <td class="num">—</td>
+      <td>${renderForwardCell(fwd)}</td>`;
+    tbody.appendChild(tr);
+  }
+}
+
+let forwardRecent = [];
+
+async function refreshForwardRecent() {
+  const ids = [];
+  if (lookupRows.length) {
+    ids.push(...lookupRows.map((i) => i.business_id).slice(-200));
+  }
+  if (lastSample) {
+    ids.push(...(lastSample.generated_ids || []).slice(-200));
+  }
+  const uniq = [...new Set(ids)];
+  if (!uniq.length) { forwardRecent = []; return; }
+  try {
+    const res = await api("/api/forward/outcomes?ids=" +
+      encodeURIComponent(uniq.join(",")));
+    forwardRecent = (res.items || []).filter((i) => i.forward);
+  } catch (_) {
+    forwardRecent = [];
+  }
 }
 
 function renderRounds(s) {
@@ -278,8 +414,8 @@ function renderRounds(s) {
     ["镜像队列", `${s.queue_depth} / ${s.queue_capacity}`],
     ["在途旧副本丢弃", s.late_copy_drops],
     ["未知令牌副本", s.unknown_mirror_drops],
-    ["业务转发", (s.console && s.console.business)
-      ? s.console.business.forwarded : "-"],
+    ["提交落地转发", (s.console && s.console.business)
+      ? s.console.business.forward_submits : "-"],
   ];
   for (const [k, v] of cardData) {
     const div = document.createElement("div");
@@ -334,12 +470,11 @@ function renderConsole(s) {
   $("console-state").textContent =
     "业务接收: " + JSON.stringify({
       received: b.received,
-      forwarded: b.forwarded,
-      forward_errors: b.forward_errors,
+      forward_submits: b.forward_submits,
       parse_errors: b.parse_errors,
-      max_forward_us: b.max_forward_us,
       last_source_port: b.last_source_port,
     }) + "\n" +
+    "落地转发: " + JSON.stringify(s.forwarder || {}) + "\n" +
     "镜像接收: " + JSON.stringify({
       received: m.received,
       parse_errors: m.parse_errors,
@@ -350,5 +485,11 @@ function renderConsole(s) {
     "内置收发端: " + JSON.stringify(agent);
 }
 
-refresh();
-setInterval(refresh, 1500);
+async function tick() {
+  await refresh();
+  await refreshForwardRecent();
+  await refreshForwardTable();
+}
+
+tick();
+setInterval(tick, 1500);
